@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Default to a phone-safe mode: the MCP server can use web auth normally, but
+# will not initiate a fresh mobile login when sleep data is requested.
+export COROS_MOBILE_AUTH_MODE="${COROS_MOBILE_AUTH_MODE:-existing}"
+export COROS_CACHE_DB="${COROS_CACHE_DB:-$ROOT/data/cache/cache.db}"
+
+cd "$ROOT"
+exec "$ROOT/scripts/coros" serve

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export COROS_MOBILE_AUTH_MODE="${COROS_MOBILE_AUTH_MODE:-existing}"
+export COROS_CACHE_DB="${COROS_CACHE_DB:-$ROOT/data/cache/cache.db}"
+export PYTHONPATH="$ROOT/vendor/coros-mcp${PYTHONPATH:+:$PYTHONPATH}"
+
+if [[ ! -x "$ROOT/.venv/bin/coros-mcp" ]]; then
+  echo "coros-mcp is not installed. Run: scripts/bootstrap.sh" >&2
+  exit 1
+fi
+
+cd "$ROOT"
+exec "$ROOT/.venv/bin/coros-mcp" "$@"

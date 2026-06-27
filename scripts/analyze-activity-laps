@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="$ROOT/vendor/coros-mcp${PYTHONPATH:+:$PYTHONPATH}"
+
+if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
+  echo "Python venv is not installed. Run: scripts/bootstrap.sh" >&2
+  exit 1
+fi
+
+exec "$ROOT/.venv/bin/python" "$ROOT/scripts/analyze_activity_laps.py" "$@"

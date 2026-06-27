@@ -1,0 +1,280 @@
+diff --git a/coros_mcp/coros_api.py b/coros_mcp/coros_api.py
+index 2cccdea..6c87f34 100644
+--- a/coros_mcp/coros_api.py
++++ b/coros_mcp/coros_api.py
+@@ -1860,24 +1860,63 @@ async def _refresh_mobile_token(auth: StoredAuth) -> bool:
+ # Mobile token — lazy acquisition and refresh
+ # ---------------------------------------------------------------------------
+ 
++def _mobile_auth_mode() -> str:
++    """Return how aggressively sleep-data calls may use mobile authentication.
++
++    COROS_MOBILE_AUTH_MODE values:
++    - off: never use mobile API auth, so get_sleep_data is unavailable.
++    - existing: use an already-present mobile token only; never refresh/login.
++    - refresh: also replay a stored mobile login payload; never use env creds.
++    - auto: upstream behavior; may perform a fresh mobile login from env creds.
++    """
++    raw = os.getenv("COROS_MOBILE_AUTH_MODE", "auto").strip().lower()
++    aliases = {
++        "0": "off",
++        "false": "off",
++        "no": "off",
++        "never": "off",
++        "disabled": "off",
++        "1": "auto",
++        "true": "auto",
++        "yes": "auto",
++        "on": "auto",
++    }
++    mode = aliases.get(raw, raw)
++    if mode in {"off", "existing", "refresh", "auto"}:
++        return mode
++    logger.warning("Invalid COROS_MOBILE_AUTH_MODE=%r; falling back to auto.", raw)
++    return "auto"
++
++
+ async def _ensure_mobile_token(auth: StoredAuth) -> bool:
+     """Ensure auth has a valid mobile access token, acquiring one on-demand if needed.
+ 
+     Resolution order:
+-    1. Token already present — nothing to do.
+-    2. Replay payload stored — try refresh (re-sends the encrypted login payload).
+-    3. Env credentials available — perform a fresh mobile login.
++    1. Respect COROS_MOBILE_AUTH_MODE.
++    2. Token already present — nothing to do.
++    3. Replay payload stored — try refresh (re-sends the encrypted login payload).
++    4. Env credentials available — perform a fresh mobile login.
+ 
+     Mobile login is deferred until the first call to fetch_sleep() so that
+     normal web-token refreshes never disrupt the Coros mobile app session.
+     """
++    mode = _mobile_auth_mode()
++    if mode == "off":
++        return False
++
+     if auth.mobile_access_token:
+         return True
+ 
++    if mode == "existing":
++        return False
++
+     # Try refreshing via the stored encrypted payload (avoids re-entering creds)
+     if auth.mobile_login_payload and await _refresh_mobile_token(auth):
+         return True
+ 
++    if mode == "refresh":
++        return False
++
+     # Fall back to a fresh mobile login using env credentials
+     creds = get_env_credentials()
+     if creds is None:
+diff --git a/coros_mcp/cache/store.py b/coros_mcp/cache/store.py
+index 60ac1c0..7179df3 100644
+--- a/coros_mcp/cache/store.py
++++ b/coros_mcp/cache/store.py
+@@ -6,6 +6,7 @@ sync_meta table that tracks the latest synced date per data type.
+ """
+ 
+ import logging
++import os
+ import sqlite3
+ import time
+ from contextlib import contextmanager
+@@ -17,7 +18,7 @@ from coros_mcp.models import ActivitySummary, DailyRecord, SleepRecord
+ 
+ logger = logging.getLogger(__name__)
+ 
+-CACHE_DB = Path.home() / ".config" / "coros-mcp" / "cache.db"
++CACHE_DB = Path(os.getenv("COROS_CACHE_DB", Path.home() / ".config" / "coros-mcp" / "cache.db")).expanduser()
+ 
+ _CREATE_SQL = """
+     CREATE TABLE IF NOT EXISTS daily_records (
+diff --git a/coros_mcp/server.py b/coros_mcp/server.py
+index 0daef17..4ca008c 100644
+--- a/coros_mcp/server.py
++++ b/coros_mcp/server.py
+@@ -500,19 +500,20 @@ def _is_empty_value(value: object) -> bool:
+     return value is None or value is False or value == 0 or value == "" or value == []
+ 
+ 
+-def _compact_activity(data: dict) -> dict:
++def _compact_activity(data: dict, *, dedupe_adjacent_laps: bool = True) -> dict:
+     """Strip zero/null/empty fields from activity detail to reduce token count.
+ 
+     Keeps the full ``summary`` (already small) and ``zoneList``, but compacts
+     ``lapList`` items by dropping empty-valued keys and per-item fields that are
+     constant or irrelevant for analysis. Also drops bulky top-level keys.
+ 
+-    Collapses *adjacent* laps whose compacted item lists are identical —
+-    climbing activities emit a ``type=2``/``type=3`` pair back-to-back that is
+-    an item-for-item copy of the same segment. Dedup is deliberately limited to
+-    consecutive laps so genuinely repeated work (e.g. two identical recovery
+-    intervals separated by work laps in a HIIT session) is preserved rather
+-    than silently merged. Empty item lists never count as duplicates.
++    When ``dedupe_adjacent_laps`` is true, collapses *adjacent* laps whose
++    compacted item lists are identical. Climbing activities emit a
++    ``type=2``/``type=3`` pair back-to-back that is an item-for-item copy of the
++    same segment. Dedup is deliberately limited to consecutive laps so genuinely
++    repeated work (e.g. two identical recovery intervals separated by work laps
++    in a HIIT session) is preserved rather than silently merged. Empty item
++    lists never count as duplicates.
+ 
+     Typical reduction: ~125k chars -> ~15-25k chars (80-85%).
+     """
+@@ -534,7 +535,7 @@ def _compact_activity(data: dict) -> dict:
+             # away (e.g. ``[{}]``) carries no content to dedup on, so never
+             # collapse those into each other.
+             has_content = any(item for item in new_lap["lapItemList"])
+-            if has_content and item_hash == prev_item_hash:
++            if dedupe_adjacent_laps and has_content and item_hash == prev_item_hash:
+                 continue
+             prev_item_hash = item_hash
+             compacted_laps.append(new_lap)
+@@ -544,7 +545,11 @@ def _compact_activity(data: dict) -> dict:
+ 
+ 
+ @mcp.tool()
+-async def get_activity_detail(activity_id: str, sport_type: int = 0) -> dict:
++async def get_activity_detail(
++    activity_id: str,
++    sport_type: int = 0,
++    preserve_all_laps: bool = True,
++) -> dict:
+     """
+     Fetch detail for a single Coros activity.
+ 
+@@ -555,6 +560,10 @@ async def get_activity_detail(activity_id: str, sport_type: int = 0) -> dict:
+     sport_type : int
+         Sport type ID from list_activities (e.g. 200=Road Bike, 201=Indoor Cycling,
+         100=Running). Required for the API call to succeed.
++    preserve_all_laps : bool
++        Keep every Coros lap/segment row in lapList. Defaults to true so 1 km
++        auto-laps and interval work/recovery segments remain visible. Set false
++        only when adjacent duplicate artifact laps make the response too noisy.
+ 
+     Returns
+     -------
+@@ -568,7 +577,7 @@ async def get_activity_detail(activity_id: str, sport_type: int = 0) -> dict:
+     try:
+         data = await _run_with_auth(coros_api.fetch_activity_detail, auth, activity_id, sport_type)
+         if "error" not in data:
+-            data = _compact_activity(data)
++            data = _compact_activity(data, dedupe_adjacent_laps=not preserve_all_laps)
+         return data
+     except Exception as exc:
+         return {"error": str(exc)}
+diff --git a/tests/test_compact_activity.py b/tests/test_compact_activity.py
+index c3c9661..5642e1a 100644
+--- a/tests/test_compact_activity.py
++++ b/tests/test_compact_activity.py
+@@ -75,6 +75,18 @@ def test_deduplicates_identical_lap_item_lists():
+     assert out["lapList"][1]["type"] == 4
+ 
+ 
++def test_can_preserve_adjacent_identical_laps_for_interval_analysis():
++    lap_items = [{"avgHr": 140, "distance": 500}]
++    data = {
++        "lapList": [
++            {"type": 2, "lapItemList": [dict(i) for i in lap_items]},
++            {"type": 3, "lapItemList": [dict(i) for i in lap_items]},
++        ]
++    }
++    out = _compact_activity(data, dedupe_adjacent_laps=False)
++    assert [lap["type"] for lap in out["lapList"]] == [2, 3]
++
++
+ def test_handles_missing_lap_list():
+     data = {"summary": {"distance": 1}}
+     assert _compact_activity(data) == {"summary": {"distance": 1}}
+diff --git a/tests/test_mobile_auth_mode.py b/tests/test_mobile_auth_mode.py
+new file mode 100644
+index 0000000..6a4bf90
+--- /dev/null
++++ b/tests/test_mobile_auth_mode.py
+@@ -0,0 +1,79 @@
++import pytest
++
++from coros_mcp import coros_api
++from coros_mcp.models import StoredAuth
++
++
++def _auth(**kwargs):
++    data = {
++        "access_token": "web-token",
++        "user_id": "user-1",
++        "region": "eu",
++        "timestamp": 0,
++        "mobile_access_token": None,
++        "mobile_login_payload": None,
++    }
++    data.update(kwargs)
++    return StoredAuth(**data)
++
++
++@pytest.mark.asyncio
++async def test_mobile_auth_mode_existing_never_fresh_logs_in(monkeypatch):
++    calls = []
++
++    async def fake_mobile_login(*args):
++        calls.append(args)
++        return "mobile-token", {"payload": True}
++
++    monkeypatch.setenv("COROS_MOBILE_AUTH_MODE", "existing")
++    monkeypatch.setenv("COROS_EMAIL", "me@example.com")
++    monkeypatch.setenv("COROS_PASSWORD", "secret")
++    monkeypatch.setattr(coros_api, "_mobile_login", fake_mobile_login)
++
++    assert await coros_api._ensure_mobile_token(_auth()) is False
++    assert calls == []
++
++
++@pytest.mark.asyncio
++async def test_mobile_auth_mode_existing_allows_present_token(monkeypatch):
++    monkeypatch.setenv("COROS_MOBILE_AUTH_MODE", "existing")
++
++    assert await coros_api._ensure_mobile_token(_auth(mobile_access_token="mobile-token")) is True
++
++
++@pytest.mark.asyncio
++async def test_mobile_auth_mode_refresh_does_not_use_env_credentials(monkeypatch):
++    login_calls = []
++    refresh_calls = []
++
++    async def fake_refresh(auth):
++        refresh_calls.append(auth)
++        return False
++
++    async def fake_mobile_login(*args):
++        login_calls.append(args)
++        return "mobile-token", {"payload": True}
++
++    monkeypatch.setenv("COROS_MOBILE_AUTH_MODE", "refresh")
++    monkeypatch.setenv("COROS_EMAIL", "me@example.com")
++    monkeypatch.setenv("COROS_PASSWORD", "secret")
++    monkeypatch.setattr(coros_api, "_refresh_mobile_token", fake_refresh)
++    monkeypatch.setattr(coros_api, "_mobile_login", fake_mobile_login)
++
++    assert await coros_api._ensure_mobile_token(_auth(mobile_login_payload={"payload": True})) is False
++    assert len(refresh_calls) == 1
++    assert login_calls == []
++
++
++@pytest.mark.asyncio
++async def test_mobile_auth_mode_auto_keeps_upstream_lazy_login(monkeypatch):
++    calls = []
++
++    async def fake_mobile_login(*args):
++        calls.append(args)
++        return "mobile-token", {"payload": True}
++
++    monkeypatch.setenv("COROS_MOBILE_AUTH_MODE", "auto")
++    monkeypatch.setenv("COROS_EMAIL", "me@example.com")
++    monkeypatch.setenv("COROS_PASSWORD", "secret")
++    monkeypatch.setattr(coros_api, "_mobile_login", fake_mobile_login)
++    monkeypatch.setattr(coros_api, "_save_auth", lambda auth: None)
++
++    auth = _auth()
++    assert await coros_api._ensure_mobile_token(auth) is True
++    assert auth.mobile_access_token == "mobile-token"
++    assert len(calls) == 1

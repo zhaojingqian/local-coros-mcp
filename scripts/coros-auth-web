@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+echo "Starting Coros web-only auth."
+echo "This runs 'coros-mcp auth-web' and does not perform mobile API login."
+echo
+
+exec "$ROOT/scripts/coros" auth-web
